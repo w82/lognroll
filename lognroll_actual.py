@@ -457,8 +457,25 @@ def get_bracket_char(log):
             bkt_close = bkt_pair[c]
     return bkt_open, bkt_close, pos
 
+# An empty key-value value ("logname= uid=0") gets no ~KV~ token, so its log has
+# one token fewer than "logname=LOGIN uid=0" and every later position shifts.
+# Give it a ~KV~ token too. Only when the next thing is another key=, a closing
+# delimiter, or the end: in "release= 0" the value is the next token.
+empty_keyval_matcher = regex.compile(r"(?<![^\s,;|(\[{])([A-Za-z_][\w.\-]*=)(?=$|[,;|)\]}]|\s+(?:$|[A-Za-z_][\w.\-]*=))")
+
+def mark_empty_keyval_values(log):
+    if '=' not in log:
+        return log
+    def label(match):
+        global seqnum
+        label_str = "~KV"+format(seqnum,'09d')+"~"
+        seqnum = (seqnum + 1) % MOD_FACTOR
+        return match.group(1)+label_str
+    return empty_keyval_matcher.sub(label, log)
+
 def custom_split(log):
 
+    log = mark_empty_keyval_values(log)
     tokenized = []
     # Determine the first occuring parentheses
     bracket_open, bracket_close, pos = get_bracket_char(log)
