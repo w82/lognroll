@@ -825,6 +825,9 @@ common_patterns = [
     {   "pattern": r"\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d{1,2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \d{4}\]",
         "serial": "1",
         "prefix":"ts_ctime" },  # [Thu Jun 09 06:07:04 2005]  (Apache, ctime)
+    {   "pattern": r"(?<!\w)(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d{1,2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \d{4}(?!\d)",
+        "serial": "1",
+        "prefix":"ts_ctime" },  # Sat Jun 11 03:28:22 2005  (Linux, unbracketed ctime)
     {   "pattern": r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d{1,2} \d{2}:\d{2}:\d{2}(?:\.\d+)?(?: \d{4})?",
         "serial": "1",
         "prefix":"ts_syslog" },  # Jun  9 06:06:20  (BSD syslog: Linux, Mac)
