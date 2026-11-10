@@ -861,6 +861,9 @@ common_patterns = [
     {   "pattern": r"(?<=^nova-[^\s]*\.log(?:\.\d+)?\.)\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])_(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?=\s)",
         "serial": "1",
         "prefix":"ts_openstack" },  # Preserve nova-*.log[.rotation]. before the timestamp
+    {   "pattern": r"(?<![\w-])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]) (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d+)?(?: [+-]\d{4})?(?![\w.:])",
+        "serial": "1",
+        "prefix":"ts_iso" },  # 2017-09-18 12:53:54,814 (Cassandra); 2017-07-01 09:57:54 +0000 (Mac)
 
     {   "pattern": r"hdfs://[^\s()]+\(->/[^\s()]+\)",
         "serial": "1",
