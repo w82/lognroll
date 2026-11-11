@@ -3113,6 +3113,8 @@ prepopulated_log_templates = []
 reuse_filename="CODE50_REUSE.p"
 
 
+STATIC_WORD_GUARD_MAX_WORDS = 5
+
 def _has_enough_static_words(fwords):
     """Merge guard: a merged template must keep at least as many words as wildcards.
 
@@ -3121,7 +3123,10 @@ def _has_enough_static_words(fwords):
     always its own '*' token (a literal '*' is preprocessed into a marker), e.g.
     INFO .*: .* = .* (1 word, 3 wildcards) is rejected, while
     INFO BlockManager: .* = .* (2 and 2) and BuildActDeviceEntry .* (1 and 1)
-    are kept.
+    are kept. Templates with more than STATIC_WORD_GUARD_MAX_WORDS words are
+    always kept: header fields such as a thread name and timestamp add
+    wildcards to every template, e.g. DEBUG [.*] .* ColumnFamilyStore.java:.* -
+    Enqueuing flush of .*: ... (7 words, 8 wildcards).
     """
     variable_count = 0
     word_count = 0
@@ -3130,7 +3135,7 @@ def _has_enough_static_words(fwords):
             variable_count += 1
         elif any(char.isalnum() for char in token):
             word_count += 1
-    return variable_count <= word_count
+    return word_count > STATIC_WORD_GUARD_MAX_WORDS or variable_count <= word_count
 
 
 def _find_covered_templates(log_template, log_templates, rep_logs, all_vect, logs):
