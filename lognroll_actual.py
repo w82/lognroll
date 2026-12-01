@@ -2456,7 +2456,87 @@ def finalize_filter_with_star(fword,fmask):
     return tfword, tfmask
 
 
-def construct_candidate_log_templates(input_logs, rep_logs):
+ANCHOR_ATTEMPTS = 20  # anchor words tried, most frequent first, before a bare ".*" is kept
+
+
+def _is_anchor_word(token):
+    """A token that stays static in a template: it has a letter and renders without any
+    wildcard. Pattern markers (~...~, placeholders such as file_path_000000001), numbers
+    and words ending in a number (PerDiskMemtableFlushWriter_0 -> PerDiskMemtableFlushWriter_.*,
+    which collapse_fenced_wildcards then widens to ".*") all fail."""
+    if not any(char.isalpha() for char in token):
+        return False
+    try:
+        return ".*" not in generate_log_template_star([token], False)
+    except AssertionError:
+        return False
+
+
+def _anchored_candidate(input_logs, rep_logs):
+    """Candidate for a sample whose template came out as a bare ".*".
+
+    A bare ".*" has no static token, so it matches every log: it takes all logs still
+    unassigned, and in _build_effective_template_set it covers the whole corpus and
+    drops every other template (cassandra_clean on GT Content: 124 templates -> 1).
+    Such a sample mixes events with no dominant token per column. Fix an anchor word
+    (column, token), most frequent first, as the uniform-wildcard branch fixes the
+    run-length token on a conflict, and build the template from the sample logs that have
+    it. The anchor column is single-valued there, so the template normally keeps the word;
+    if it still renders as ".*" the next anchor is tried, without nested anchoring.
+    Returns None when no anchor gives a template with a static token.
+    """
+    counts = defaultdict(int)
+    for tlog in input_logs:
+        for position, token in enumerate(tlog):
+            if _is_anchor_word(token):
+                counts[(position, token)] += 1
+    ranked = sorted(counts, key=lambda key: (-counts[key], key[0], key[1]))  # ties: leftmost column, then token
+    for position, token in ranked[:ANCHOR_ATTEMPTS]:
+        subset = [tlog for tlog in input_logs if len(tlog) > position and tlog[position] == token]
+        template = construct_candidate_log_templates(subset, rep_logs, anchor_bare=False)[-1]
+        _debug_event("bare_wildcard_anchor", position=position, token=token, subset=len(subset), sample=len(input_logs), template=template)
+        if template != ".*":
+            print("   Bare .* candidate replaced: anchor", repr(token), "at column", position, "("+str(len(subset))+"/"+str(len(input_logs))+" sample logs) ->", template)
+            return template
+    return _literal_anchor_candidate(input_logs)
+
+
+def _escape_template_literal(text):
+    # Same escaping as generate_log_template_star applies to static text.
+    text = text.replace("\\", "\\\\")
+    for char in "-[]()$?+|{}":
+        text = text.replace(char, "\\"+char)
+    return text
+
+
+def _literal_anchor_candidate(input_logs):
+    """Last resort when no word renders static: every word with a letter ends in a number,
+    e.g. "PerDiskMemtableFlushWriter_0 0 0 0 0 0", where generate_log_template_star turns
+    _0 into _.* and collapse_fenced_wildcards widens the token to ".*". Keep the most
+    frequent such word literally: ".* " before it unless it is in column 0, the following
+    separator when all logs share it, and ".*" after it. Pattern markers (~...~) are skipped."""
+    counts = defaultdict(int)
+    for tlog in input_logs:
+        for position, token in enumerate(tlog):
+            if "~" not in token and any(char.isalpha() for char in token):
+                counts[(position, token)] += 1
+    if not counts:
+        return None
+    position, token = min(counts, key=lambda key: (-counts[key], key[0], key[1]))
+    subset = [tlog for tlog in input_logs if len(tlog) > position and tlog[position] == token]
+    template = (".*" if position > 0 else "") + _escape_template_literal(token)
+    rest = [tlog[position+1:] for tlog in subset]
+    if all(rest) and len({tail[0] for tail in rest}) == 1:
+        template += _escape_template_literal(rest[0][0])
+        rest = [tail[1:] for tail in rest]
+    if any(rest):
+        template += ".*"
+    print("   Bare .* candidate replaced: literal anchor", repr(token), "at column", position, "("+str(len(subset))+"/"+str(len(input_logs))+" sample logs) ->", template)
+    _debug_event("bare_wildcard_literal_anchor", position=position, token=token, subset=len(subset), sample=len(input_logs), template=template)
+    return template
+
+
+def construct_candidate_log_templates(input_logs, rep_logs, anchor_bare=True):
 
     global tm005
 
@@ -2630,6 +2710,20 @@ def construct_candidate_log_templates(input_logs, rep_logs):
     if MISSING_TOKEN in template_words:
         template_words = template_words[:template_words.index(MISSING_TOKEN)]
     log_template = generate_log_template_star(template_words,True)
+
+    # A template must keep at least one static token; a bare ".*" absorbs every log.
+    # Branch candidates come from partly filled filters and can be bare too: drop them.
+    if ".*" in candidate_set:
+        print("   Bare .* branch candidate dropped")
+        _debug_event("bare_wildcard_branch_dropped", candidates=candidate_set)
+        candidate_set = [template for template in candidate_set if template != ".*"]
+    if log_template == ".*" and anchor_bare:
+        anchored = _anchored_candidate(input_logs, rep_logs)
+        if anchored is None:
+            print("   WARNING: bare .* candidate kept, the sample has no anchor word")
+            _debug_event("bare_wildcard_kept", sample=len(input_logs))
+        else:
+            log_template = anchored
 
     candidate_set.append(log_template)
 
