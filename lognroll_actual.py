@@ -2139,6 +2139,7 @@ def Generate_log_template(fwords):
     log_template = regex.sub("\?","\?",log_template)
     log_template = regex.sub("\+","\+",log_template)
     log_template = regex.sub("\|","\|",log_template)
+    log_template = regex.sub(r"\^", r"\\^", log_template)
     #log_template = re.sub("\\\\","~201~",log_template)
 
     log_template = regex.sub("\*","\S+",log_template)
@@ -2294,6 +2295,9 @@ def generate_log_template_star(fwords,realcall):
     log_template = regex.sub("\|","\|",log_template)
     log_template = regex.sub(r"\{", r"\\{", log_template)
     log_template = regex.sub(r"\}", r"\\}", log_template)
+    # A literal "^" mid-template is a start anchor and matches nothing, e.g.
+    # Thunderbird "MUREToList(^sn289|sn29[0-9]$|...)".
+    log_template = regex.sub(r"\^", r"\\^", log_template)
     #log_template = re.sub("\\\\","~201~",log_template)
 
     #log_template = re.sub("\*","\S+",log_template)
@@ -2504,7 +2508,7 @@ def _anchored_candidate(input_logs, rep_logs):
 def _escape_template_literal(text):
     # Same escaping as generate_log_template_star applies to static text.
     text = text.replace("\\", "\\\\")
-    for char in "-[]()$?+|{}":
+    for char in "-[]()$?+|{}^":
         text = text.replace(char, "\\"+char)
     return text
 
