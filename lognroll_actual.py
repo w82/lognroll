@@ -2980,6 +2980,30 @@ def _leaf_template_assignment(leaf_node):
     return templates, match_lists
 
 
+def _leaf_template_strings(leaf_node):
+    """The template column of _leaf_template_assignment, without building the
+    per-template log lists (about 0.9 GiB per leaf at Thunderbird size)."""
+    return [_display_template(str(leaf_node.log_templates[template_index]["template"]))
+            for template_index in sorted(set(leaf_node.all_vect))
+            if leaf_node.log_templates[template_index] is not None]
+
+
+def _divergence_representatives(leaf_nodes, logs, coverage_cache):
+    """One representative leaf per distinct effective template set (lowest name),
+    in first-seen order. Only the leaf is kept, not its assignment: holding every
+    group's match lists ran Thunderbird_clean (320 leaves) out of memory."""
+    representatives = {}  # effective score_key -> leaf node
+    for leaf_node in leaf_nodes:
+        selected, _ = _build_effective_template_set(leaf_node.log_templates, logs, coverage_cache)
+        if len(selected) == 0:
+            continue
+        score_key = tuple(sorted((t["count"], t["template"]) for t in selected))
+        representative = representatives.get(score_key)
+        if representative is None or leaf_node.name < representative.name:
+            representatives[score_key] = leaf_node
+    return list(representatives.values())
+
+
 def _save_divergence_json(tree, logs, output_path):
     """Write {logs, candidates, matches} for the completed leaves.
 
@@ -2996,47 +3020,35 @@ def _save_divergence_json(tree, logs, output_path):
                    exactly one template
 
     Dedup is on the effective template set; the per-leaf templates and matches
-    are the leaf's raw log_templates / all_vect assignment.
+    are the leaf's raw log_templates / all_vect assignment. Each representative's
+    matches are rebuilt from its all_vect while writing, one leaf at a time.
     """
     leaf_nodes = _collect_completed_leaf_nodes(tree)
-    coverage_cache = {}
-    groups = {}  # effective score_key -> {"rep": name, "templates": [...], "matches": [...]}
-    for leaf_node in leaf_nodes:
-        selected, _ = _build_effective_template_set(leaf_node.log_templates, logs, coverage_cache)
-        if len(selected) == 0:
-            continue
-        score_key = tuple(sorted((t["count"], t["template"]) for t in selected))
-        templates, match_lists = _leaf_template_assignment(leaf_node)
-        group = groups.get(score_key)
-        if group is None:
-            groups[score_key] = {"rep": leaf_node.name, "templates": templates, "matches": match_lists}
-        elif leaf_node.name < group["rep"]:
-            group["rep"] = leaf_node.name
-            group["templates"] = templates
-            group["matches"] = match_lists
+    representatives = _divergence_representatives(leaf_nodes, logs, {})
 
-    candidates = {}
-    matches = {}
-    for group in groups.values():
-        candidates[group["rep"]] = group["templates"]
-        matches[group["rep"]] = group["matches"]
+    def write_entries(file_handle, entries):
+        for entry_index, entry in enumerate(entries):
+            file_handle.write((',' if entry_index else '') + '\n      ' + json.dumps(entry, ensure_ascii=False))
 
-    payload = {"logs": list(logs), "candidates": candidates, "matches": matches}
     directory = os.path.dirname(output_path) or "."
     os.makedirs(directory, exist_ok=True)
     file_descriptor, temporary_path = tempfile.mkstemp(prefix=".divergence.", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(file_descriptor, "w", encoding="utf-8") as file_handle:
             file_handle.write('{\n  "logs": [')
-            for index, log in enumerate(payload["logs"]):
+            for index, log in enumerate(logs):
                 file_handle.write((',' if index else '') + '\n    ' + json.dumps(log, ensure_ascii=False))
             file_handle.write('\n  ],')
             for field in ("candidates", "matches"):
                 file_handle.write('\n  ' + json.dumps(field) + ': {')
-                for group_index, (name, entries) in enumerate(payload[field].items()):
-                    file_handle.write((',' if group_index else '') + '\n    ' + json.dumps(name, ensure_ascii=False) + ': [')
-                    for entry_index, entry in enumerate(entries):
-                        file_handle.write((',' if entry_index else '') + '\n      ' + json.dumps(entry, ensure_ascii=False))
+                for group_index, leaf_node in enumerate(representatives):
+                    file_handle.write((',' if group_index else '') + '\n    ' + json.dumps(leaf_node.name, ensure_ascii=False) + ': [')
+                    if field == "candidates":
+                        write_entries(file_handle, _leaf_template_strings(leaf_node))
+                    else:
+                        _, match_lists = _leaf_template_assignment(leaf_node)
+                        write_entries(file_handle, match_lists)
+                        del match_lists
                     file_handle.write('\n    ]')
                 file_handle.write('\n  }' + (',' if field == "candidates" else ''))
             file_handle.write('\n}\n')
@@ -3045,7 +3057,7 @@ def _save_divergence_json(tree, logs, output_path):
         if os.path.exists(temporary_path):
             os.remove(temporary_path)
         raise
-    print("Saved divergence JSON:", len(candidates), "candidate set(s),", output_path)
+    print("Saved divergence JSON:", len(representatives), "candidate set(s),", output_path)
     return output_path
 
 
