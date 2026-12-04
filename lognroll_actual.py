@@ -8,6 +8,7 @@ import copy
 import time
 import uuid
 import json
+import csv
 import numpy
 import argparse
 import pickle
@@ -2957,35 +2958,25 @@ def _display_template(template):
     return regex.sub(r"\\(.)", r"\1", template)
 
 
-def _leaf_template_assignment(leaf_node):
-    """The leaf's own log -> template assignment, straight from all_vect.
+def _leaf_event_ids(leaf_node):
+    """The leaf's own log -> template assignment as EventIds.
 
     all_vect[log_index] is the index into leaf_node.log_templates of the template
-    that claimed that log during discovery, so this is a true partition: every
-    log belongs to exactly one template. Returns
-    ([template string, ...], [[log index, ...], ...]) in template-index order.
+    that claimed that log during discovery, so every log belongs to exactly one
+    template. The templates that claimed a log get EventId 1, 2, ... in
+    log_templates order. Returns ([template string, ...], labels), where
+    labels[template_index] is that template's EventId as a string, or "" for a
+    None entry (its logs get no EventId).
     """
-    by_template_index = {}
-    for log_index, template_index in enumerate(leaf_node.all_vect):
-        by_template_index.setdefault(template_index, []).append(log_index)
-
+    labels = [""] * len(leaf_node.log_templates)
     templates = []
-    match_lists = []
-    for template_index in sorted(by_template_index):
+    for template_index in sorted(set(leaf_node.all_vect)):
         entry = leaf_node.log_templates[template_index]
         if entry is None:
             continue
         templates.append(_display_template(str(entry["template"])))
-        match_lists.append(by_template_index[template_index])
-    return templates, match_lists
-
-
-def _leaf_template_strings(leaf_node):
-    """The template column of _leaf_template_assignment, without building the
-    per-template log lists (about 0.9 GiB per leaf at Thunderbird size)."""
-    return [_display_template(str(leaf_node.log_templates[template_index]["template"]))
-            for template_index in sorted(set(leaf_node.all_vect))
-            if leaf_node.log_templates[template_index] is not None]
+        labels[template_index] = str(len(templates))
+    return templates, labels
 
 
 def _divergence_representatives(leaf_nodes, logs, coverage_cache):
@@ -3004,61 +2995,55 @@ def _divergence_representatives(leaf_nodes, logs, coverage_cache):
     return list(representatives.values())
 
 
-def _save_divergence_json(tree, logs, output_path):
-    """Write {logs, candidates, matches} for the completed leaves.
+def _save_divergence_csv(tree, logs, output_stem):
+    """Write the completed leaves' candidates in the Loghub-2.0 layout that LUNAR
+    saves (<name>.log_structured.csv and <name>.log_templates.csv), with one
+    EventId column per candidate in place of the single EventId column:
 
-    Same schema as the leaf-dump artifacts (hadoop_branch_stress.json,
-    cassandra_leaf_divergence/cassandra_clean.json):
-      logs       - the full preprocessed corpus, one string per line
-      candidates - {representative leaf name: [template, ...]}, one representative
-                   per distinct *effective* template set (same dedup as
-                   _select_best_leaf), so >1 key means the parallel branches
-                   diverged after dedup
-      matches    - {same leaf name: [[log index, ...], ...]}, parallel to
-                   candidates: the logs each template claimed, taken from the
-                   representative leaf's own all_vect, so every log appears under
-                   exactly one template
+      <output_stem>.log_templates.csv   Candidate,EventId,EventTemplate
+      <output_stem>.log_structured.csv  LineId,Content,<candidate>,<candidate>,...
 
-    Dedup is on the effective template set; the per-leaf templates and matches
-    are the leaf's raw log_templates / all_vect assignment. Each representative's
-    matches are rebuilt from its all_vect while writing, one leaf at a time.
+    The structured file has one row per preprocessed log, LineId from 1. A
+    candidate is one representative leaf per distinct *effective* template set
+    (same dedup as _select_best_leaf), named by the leaf, so >1 candidate means
+    the parallel branches diverged after dedup. Its column is the leaf's own
+    all_vect assignment, so a log has exactly one EventId per candidate.
+    EventIds are plain integers (LUNAR writes "E1") so the columns read as numbers.
     """
     leaf_nodes = _collect_completed_leaf_nodes(tree)
     representatives = _divergence_representatives(leaf_nodes, logs, {})
+    event_ids = [_leaf_event_ids(leaf_node) for leaf_node in representatives]
 
-    def write_entries(file_handle, entries):
-        for entry_index, entry in enumerate(entries):
-            file_handle.write((',' if entry_index else '') + '\n      ' + json.dumps(entry, ensure_ascii=False))
-
-    directory = os.path.dirname(output_path) or "."
+    directory = os.path.dirname(output_stem) or "."
     os.makedirs(directory, exist_ok=True)
-    file_descriptor, temporary_path = tempfile.mkstemp(prefix=".divergence.", suffix=".tmp", dir=directory)
+    paths = {kind: output_stem + ".log_" + kind + ".csv" for kind in ("templates", "structured")}
+    temporary_paths = {}
     try:
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as file_handle:
-            file_handle.write('{\n  "logs": [')
-            for index, log in enumerate(logs):
-                file_handle.write((',' if index else '') + '\n    ' + json.dumps(log, ensure_ascii=False))
-            file_handle.write('\n  ],')
-            for field in ("candidates", "matches"):
-                file_handle.write('\n  ' + json.dumps(field) + ': {')
-                for group_index, leaf_node in enumerate(representatives):
-                    file_handle.write((',' if group_index else '') + '\n    ' + json.dumps(leaf_node.name, ensure_ascii=False) + ': [')
-                    if field == "candidates":
-                        write_entries(file_handle, _leaf_template_strings(leaf_node))
-                    else:
-                        _, match_lists = _leaf_template_assignment(leaf_node)
-                        write_entries(file_handle, match_lists)
-                        del match_lists
-                    file_handle.write('\n    ]')
-                file_handle.write('\n  }' + (',' if field == "candidates" else ''))
-            file_handle.write('\n}\n')
-        os.replace(temporary_path, output_path)
+        for kind in paths:
+            file_descriptor, temporary_paths[kind] = tempfile.mkstemp(prefix=".divergence.", suffix=".tmp", dir=directory)
+            with os.fdopen(file_descriptor, "w", encoding="utf-8", newline="") as file_handle:
+                writer = csv.writer(file_handle, lineterminator="\n")
+                if kind == "templates":
+                    writer.writerow(("Candidate", "EventId", "EventTemplate"))
+                    for leaf_node, (templates, _) in zip(representatives, event_ids):
+                        writer.writerows((leaf_node.name, event_id, template) for event_id, template in enumerate(templates, 1))
+                else:
+                    writer.writerow(("LineId", "Content", *(leaf_node.name for leaf_node in representatives)))
+                    for start in range(0, len(logs), 16384):
+                        stop = min(start + 16384, len(logs))
+                        columns = [list(map(labels.__getitem__, leaf_node.all_vect[start:stop]))
+                                   for leaf_node, (_, labels) in zip(representatives, event_ids)]
+                        rows = zip(*columns) if columns else [()] * (stop - start)
+                        writer.writerows((start + offset + 1, logs[start + offset], *row) for offset, row in enumerate(rows))
+        for kind, temporary_path in temporary_paths.items():
+            os.replace(temporary_path, paths[kind])
     except BaseException:
-        if os.path.exists(temporary_path):
-            os.remove(temporary_path)
+        for temporary_path in temporary_paths.values():
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
         raise
-    print("Saved divergence JSON:", len(representatives), "candidate set(s),", output_path)
-    return output_path
+    print("Saved divergence CSV:", len(representatives), "candidate set(s),", paths["structured"])
+    return paths["structured"]
 
 
 def _select_best_leaf(tree, logs):
@@ -3907,7 +3892,7 @@ if __name__ == '__main__':
         parser.add_argument('--workers', type=int, default=1, help='Maximum concurrent candidate branches (default: 1).')
         parser.add_argument('--parallel-backend', choices=['process', 'thread'], default='process', help='Execution backend for --workers > 1 (default: process).')
         parser.add_argument('--seed', type=int, required=False, help='Seed Python and NumPy random generators for reproducible discovery.')
-        parser.add_argument('--divergence-json', action='store_true', help='Write {logs, candidates, matches} for the completed leaves after discovery to leaf_nodes/<input stem>.json next to this script.')
+        parser.add_argument('--divergence-csv', action='store_true', help='Write the completed leaves\' candidates after discovery to leaf_nodes/<input stem>.log_structured.csv and .log_templates.csv next to this script (Loghub-2.0 layout, one EventId column per candidate).')
         # Now, we don't need clean mode
         parser.add_argument('--clean',  action='store_true', required=False, help='When specified, it deletes intermediate pickle files of tokenized log data and reprocess them. It takes longer.')
 
@@ -4035,10 +4020,9 @@ if __name__ == '__main__':
     print("\033[1;34m",tree.show("top"),"...\033[0m")
     print(" ")
 
-    if args.divergence_json:
+    if args.divergence_csv:
         stem = os.path.splitext(os.path.basename(openfile_list[0].name))[0]
-        divergence_json_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leaf_nodes", stem + ".json")
-        _save_divergence_json(tree, log_dataset.logs, divergence_json_path)
+        _save_divergence_csv(tree, log_dataset.logs, os.path.join(os.path.dirname(os.path.abspath(__file__)), "leaf_nodes", stem))
 
     scoring_checkpt = time.time()
     best_result = _select_best_leaf(tree,log_dataset.logs)
